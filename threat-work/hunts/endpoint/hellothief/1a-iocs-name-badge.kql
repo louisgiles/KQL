@@ -1,5 +1,5 @@
 // name:              HelloThief 1A: The Name Badge (IOCs)
-// purpose:           Find the HelloThief tool, its repo and its accomplice tooling by name across process, file and network telemetry.
+// purpose:           Find the HelloThief tool, its repo, its loot files and its accomplice tooling by name across process, file and network telemetry.
 // starting_entities: None, runs population-wide. Optionally SHA256 values dropped into HashIOCs.
 // required_tables:   DeviceProcessEvents
 // optional_tables:   DeviceFileEvents, DeviceNetworkEvents (union isfuzzy=true; a missing table only removes that arm)
@@ -11,14 +11,17 @@
 //
 // The thief wearing a badge with his name on it.
 // HelloThief is a public Python script, so nobody has published hashes worth having and one edit would break them
-// anyway. What survives is names and repo strings. HashIOCs is an empty slot for SHA256s if you hash a copy yourself.
-// Tier "HelloThief" is the real thing. Tier "Accomplice" is the supporting cast (ROADtools, hashcat) and will also
-// light up for any other red team work.
+// anyway. What survives is names, repo strings and loot file names. HashIOCs is an empty slot for SHA256s if you hash a copy yourself.
+// Tier "HelloThief" is the real thing. Tier "Accomplice" is the supporting cast (ROADtools, hashcat, loot/staging names)
+// and will also light up for any other red team work.
+// Loot/staging names (hc28100, ngc_export, prt_data.json, token_ms_graph.json) come from the colleague write-up and are unverified.
+// This only fires where the operator's own machine is onboarded (insider, red team, compromised admin box). It is not victim-side coverage.
+// The network arm effectively matches on command line only: RemoteUrl is usually just the host (github.com).
 // Surface: Defender Advanced Hunting (Timestamp).
 
 let Lookback = 30d;
 let Primary = dynamic(["hellothief", "OffsecPierogi"]);
-let AllNames = dynamic(["hellothief", "OffsecPierogi", "roadtx", "roadrecon", "PRTremote", "hashcat"]);
+let AllNames = dynamic(["hellothief", "OffsecPierogi", "roadtx", "roadrecon", "PRTremote", "hashcat", "hc28100", "ngc_export", "prt_data.json", "token_ms_graph.json"]);
 let HashIOCs = dynamic([]);
 union isfuzzy=true
     (DeviceProcessEvents
