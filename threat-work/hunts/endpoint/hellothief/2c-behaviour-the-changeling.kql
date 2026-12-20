@@ -1,9 +1,9 @@
 // name:              HelloThief 2C: The Changeling (Behaviour)
-// purpose:           Find a Windows Hello for Business key being used somewhere it was never provisioned: on a device ID with no fresh key registration, or from a network that user's Hello key has never been used from.
+// purpose:           Find a Windows Hello for Business key being used somewhere it was never provisioned: on a device ID with no fresh key registration, from a network that user's Hello key has never been used from, or from an IP that Defender never saw the device on.
 // starting_entities: None, runs tenant-wide.
 // required_tables:   SigninLogs
-// optional_tables:   AADNonInteractiveUserSignInLogs, AuditLogs (union isfuzzy=true; without AuditLogs every new device looks unprovisioned, so KeyNeverProvisioned stops meaning anything)
-// variables:         Lookback, Baseline, MinBaselineDays, OverlapWindow, MinScore, W_* weights
+// optional_tables:   AADNonInteractiveUserSignInLogs, AuditLogs, DeviceInfo (union isfuzzy=true; without AuditLogs every new device looks unprovisioned, so KeyNeverProvisioned stops meaning anything; without DeviceInfo the Defender cross-check is silent)
+// variables:         Lookback, Baseline, MinBaselineDays, OverlapWindow, DefenderLag, MinAgreement, MinCalibrationSignins, MinScore, W_* weights
 // time_window:       7d hunt window ending at run time, plus the 21d before it as each user's baseline.
 // done_criteria:     Every row scoring 3 or more is tied to a real device the user holds (new laptop with a fresh key, known VPN or travel) or escalated; lower scores are closed once the network is explained.
 // artifact_type:     hunt
@@ -14,71 +14,120 @@
 // with the "Windows Hello for Business" method like any other, so the hunt starts from every Hello key use and asks
 // whether the device or the network is new for that user.
 //
-// Two paths, one query (see the Path column). Neither is confirmed as the way HelloThief actually authenticates:
-//   New device ID      The thief mints the PRT on a device of his own, so the sign-ins carry HIS device ID. TrustedSec's
-//                      kid-vs-device-cert mismatch detection points at this. A real new laptop provisions a new Hello
-//                      key first (an "Update user" audit event with SearchableDeviceKey and NGC usage that names the
-//                      device). A stolen key just turns up and works: KeyNeverProvisioned, matched per device ID.
-//   Known device ID    The victim's real device ID replayed from somewhere else. The loot (device RSA key, transport
-//                      key) is what you would need for this, so it may well be the default. Novelty alone is hotel wifi,
-//                      so the tell is TwoPlacesAtOnce: the Hello sign-in from the new network is sandwiched, inside
-//                      OverlapWindow, between the user's ordinary sign-ins from a usual network.
+// Two paths, one query (see the Path column). Both are documented, one source each. Neither has been seen in a
+// sign-in log, so the device ID each leaves is inferred from the design:
+//   Known device ID    The route the tool's own README describes, so treat it as the default. HelloThief requests the
+//                      PRT itself, signing with the stolen auth key and the target's device transport key, and only
+//                      prints roadtx commands if that fails. That should put the victim's REAL device ID on the
+//                      sign-ins, arriving from the thief's network. Novelty alone is hotel wifi, so there are two tells.
+//                      TwoPlacesAtOnce: the Hello sign-in from the new network is sandwiched, inside OverlapWindow,
+//                      between the user's ordinary sign-ins from a usual network.
+//                      DefenderNeverSawIP: see the cross-check below.
+//   New device ID      The route the TrustedSec post demonstrates. The thief registers a device he controls with roadtx
+//                      and mints the PRT there, so the sign-ins carry HIS device ID. TrustedSec's kid-vs-device-cert
+//                      mismatch detection points at this. A real new laptop provisions a new Hello key first (an
+//                      "Update user" audit event with SearchableDeviceKey and NGC usage that names the device). A
+//                      stolen key just turns up and works: KeyNeverProvisioned, matched per device ID.
 //   No device ID       Hello key used with no device attached at all. Rare and worth a look on its own.
 //
+// The Defender cross-check (see the DefenderView column):
+//   The real laptop tells Defender where it is. DeviceInfo carries its public IP, keyed by the same Entra device ID
+//   the sign-in carries. So for every Hello sign-in the query asks whether Defender ever saw that device on that IP.
+//     DefenderNeverSawIP   Entra says the device signed in from an IP that Defender never saw it on. Scores W_DefenderNeverSawIP
+//                          and is a trigger in its own right, so a thief on the same ISP as the victim, or working
+//                          while the laptop is shut, still surfaces.
+//     RealDeviceConfirmed  Every sign-in in the row came from an IP Defender saw the device on. That is the real
+//                          machine roaming, so the score is forced to zero. This is what clears hotel wifi and
+//                          split-tunnel VPN.
+//   Guard rails: IPv4 only (Defender mostly reports IPv4 while Entra often logs IPv6, so IPv6 sign-ins are not
+//   compared). Self-calibrating per device: the check only speaks when at least MinAgreement of that device's
+//   baseline Hello sign-ins came from IPs Defender saw, over at least MinCalibrationSignins sign-ins. Proxied or
+//   always-on-VPN tenants fail that test and fall back to the other signals. Sign-ins younger than DefenderLag are not
+//   judged, to give Defender time to report.
+//
 // Score is the sum of the W_* weights. It prioritises review. It is not a probability.
-// HYPOTHESIS GRADE. Not yet run on live data. Before trusting a score, run it across a known-good new laptop
-// enrolment and confirm FreshKeyForDevice is true for that device. If it is not, the key-registration audit event
-// does not carry the device ID in your tenants: fall back to a per-user count (FreshKeys > 0) and accept that a user
-// with a genuine new laptop masks any other new device that week.
+// HYPOTHESIS GRADE. Not yet run on live data. Two things to validate before trusting a score:
+//   1. Run it across a known-good new laptop enrolment and confirm FreshKeyForDevice is true for that device. If it is
+//      not, the key-registration audit event does not carry the device ID in your tenants: fall back to a per-user
+//      count (FreshKeys > 0) and accept that a user with a genuine new laptop masks any other new device that week.
+//   2. Pick a known traveller and confirm their hotel or home IP shows up in DeviceInfo.PublicIP for the laptop. If
+//      short stays never appear, DefenderNeverSawIP will over-fire: raise MinAgreement or drop its weight.
 // Known gaps:
 //   - Networks are compared by ASN where the log has one, otherwise by IP. An attacker on the same big ISP as the user
-//     (BT, Virgin, Sky...) is not a new network, so neither TwoPlaces nor NewNetwork fires.
+//     (BT, Virgin, Sky...) is not a new network, so neither TwoPlaces nor NewNetwork fires. The Defender cross-check
+//     closes this for IPv4 sign-ins on onboarded, calibrated devices. Elsewhere it stays open.
 //   - Users with fewer than MinBaselineDays of Hello use in the baseline are dropped: new starters and recently
 //     enrolled victims are not covered. A clean result is not full coverage.
 //   - Known-device path depends on the victim's device generating background sign-ins. Laptop off (nights, weekends)
-//     means nothing to sandwich against; only NewCountry scores.
-// Expected benign noise: split-tunnel VPN on a new wifi (two places at once, honestly), travel, and new laptops
-// before their first compliance check-in.
+//     means nothing to sandwich against. The Defender cross-check closes this too, on the same conditions.
+//   - A thief behind the same NAT as the real device (same office, same house) matches Defender's IP history and is
+//     cleared as RealDeviceConfirmed. Network evidence cannot separate them.
+// Expected benign noise: split-tunnel VPN on a new wifi (two places at once, honestly), travel, new laptops before
+// their first compliance check-in, and for the cross-check, phone tethering and brief stops on a network that
+// Defender never got round to reporting.
 // Performance: HelloUse reads 28d of AADNonInteractiveUserSignInLogs. If slow on large tenants, drop that arm from
 // HelloUse (Hello PRT issuance should land in SigninLogs; confirm in one tenant first) and keep it in HomeActivity.
-// Surface: Sentinel Log Analytics (TimeGenerated).
+// Surface: Sentinel Log Analytics (TimeGenerated). The cross-check needs DeviceInfo streamed into the same workspace
+// by the Defender XDR connector.
 
 let Lookback = 7d;
 let Baseline = 21d;
 let MinBaselineDays = 3;
 let OverlapWindow = 1h;
+let DefenderLag = 6h;
+let MinAgreement = 0.8;
+let MinCalibrationSignins = 5;
 let MinScore = 1;
 let W_TwoPlaces = 3;
 let W_KeyNeverProvisioned = 3;
+let W_DefenderNeverSawIP = 3;
 let W_Unmanaged = 1;
 let W_NewCountry = 1;
 //
 let HuntStart = ago(Lookback);
 let BaselineStart = ago(Lookback + Baseline);
 let NetworkOf = (Asn:string, Ip:string) { iff(isnotempty(Asn) and Asn != "0", strcat("AS", Asn), Ip) };
+let DefenderSets = union isfuzzy=true
+        (datatable(DeviceId:string, PublicIP:string) []),
+        (DeviceInfo
+        | where TimeGenerated > BaselineStart
+        | where isnotempty(AadDeviceId) and isnotempty(PublicIP)
+        | project DeviceId = tolower(AadDeviceId), PublicIP)
+    | summarize DefenderIPs = make_set(PublicIP, 1000) by DeviceId;
 let HelloUse = materialize(
     union isfuzzy=true
         (SigninLogs
         | where TimeGenerated > BaselineStart
         | where ResultType == "0" and tostring(AuthenticationDetails) has "Windows Hello for Business"
         | extend D = parse_json(tostring(DeviceDetail))
-        | project TimeGenerated, User = tolower(UserPrincipalName), DeviceId = tostring(D.deviceId), DeviceName = tostring(D.displayName), Trusted = coalesce(tobool(D.isCompliant), false) or coalesce(tobool(D.isManaged), false), IPAddress, Network = NetworkOf(tostring(column_ifexists("AutonomousSystemNumber", "")), IPAddress), Country = tostring(column_ifexists("Location", "")), AppDisplayName),
+        | project TimeGenerated, User = tolower(UserPrincipalName), DeviceId = tolower(tostring(D.deviceId)), DeviceName = tostring(D.displayName), Trusted = coalesce(tobool(D.isCompliant), false) or coalesce(tobool(D.isManaged), false), IPAddress, Network = NetworkOf(tostring(column_ifexists("AutonomousSystemNumber", "")), IPAddress), Country = tostring(column_ifexists("Location", "")), AppDisplayName),
         (AADNonInteractiveUserSignInLogs
         | where TimeGenerated > BaselineStart
         | where ResultType == "0" and tostring(AuthenticationDetails) has "Windows Hello for Business"
         | extend D = parse_json(tostring(DeviceDetail))
-        | project TimeGenerated, User = tolower(UserPrincipalName), DeviceId = tostring(D.deviceId), DeviceName = tostring(D.displayName), Trusted = coalesce(tobool(D.isCompliant), false) or coalesce(tobool(D.isManaged), false), IPAddress, Network = NetworkOf(tostring(column_ifexists("AutonomousSystemNumber", "")), IPAddress), Country = tostring(column_ifexists("Location", "")), AppDisplayName));
+        | project TimeGenerated, User = tolower(UserPrincipalName), DeviceId = tolower(tostring(D.deviceId)), DeviceName = tostring(D.displayName), Trusted = coalesce(tobool(D.isCompliant), false) or coalesce(tobool(D.isManaged), false), IPAddress, Network = NetworkOf(tostring(column_ifexists("AutonomousSystemNumber", "")), IPAddress), Country = tostring(column_ifexists("Location", "")), AppDisplayName)
+    | join kind=leftouter DefenderSets on DeviceId
+    | extend DefenderKnows = isnotnull(DefenderIPs) and array_length(DefenderIPs) > 0
+    | extend DefenderSawIP = iff(DefenderKnows, set_has_element(DefenderIPs, IPAddress), false)
+    | extend Comparable = DefenderKnows and IPAddress !contains ":"
+    | project TimeGenerated, User, DeviceId, DeviceName, Trusted, IPAddress, Network, Country, AppDisplayName, DefenderKnows, DefenderSawIP, Comparable);
 let Usual = HelloUse
     | where TimeGenerated < HuntStart
     | summarize UsualNetworks = make_set(Network, 100), UsualDevices = make_set(DeviceId, 50), UsualCountries = make_set(Country, 20), BaselineDays = dcount(bin(TimeGenerated, 1d)) by User;
+let Calibration = HelloUse
+    | where TimeGenerated < HuntStart and Comparable
+    | summarize CalSignins = count(), Agreement = round(todouble(countif(DefenderSawIP)) / count(), 2) by DeviceId;
 let Strange = materialize(
     HelloUse
     | where TimeGenerated >= HuntStart
     | join kind=inner Usual on User
     | where BaselineDays >= MinBaselineDays
+    | join kind=leftouter Calibration on DeviceId
+    | extend Calibrated = coalesce(CalSignins, 0) >= MinCalibrationSignins and coalesce(Agreement, 0.0) >= MinAgreement
     | extend NewNetwork = not(set_has_element(UsualNetworks, Network)), NewDevice = not(set_has_element(UsualDevices, DeviceId)), NewCountry = isnotempty(Country) and not(set_has_element(UsualCountries, Country))
-    | where NewNetwork or NewDevice
-    | project TimeGenerated, User, DeviceId, DeviceName, Trusted, IPAddress, Network, Country, AppDisplayName, NewNetwork, NewDevice, NewCountry);
+    | extend DefenderMismatch = Comparable and Calibrated and not(DefenderSawIP) and TimeGenerated < ago(DefenderLag)
+    | where NewNetwork or NewDevice or DefenderMismatch
+    | project TimeGenerated, User, DeviceId, DeviceName, Trusted, IPAddress, Network, Country, AppDisplayName, NewNetwork, NewDevice, NewCountry, DefenderKnows, DefenderSawIP, Comparable, Calibrated, DefenderMismatch, Agreement);
 let StrangeUsers = Strange | where NewNetwork | distinct User;
 let HomeActivity = union isfuzzy=true
         (SigninLogs
@@ -98,7 +147,7 @@ let TwoPlaces = Strange
     | project User, DeviceId, Network, StrangeTime = TimeGenerated
     | join kind=inner HomeActivity on User
     | where HomeTime between ((StrangeTime - OverlapWindow) .. (StrangeTime + OverlapWindow))
-    | summarize HomeBefore = countif(HomeTime < bin(StrangeTime, 1m)), HomeAfter = countif(HomeTime > bin(StrangeTime, 1m)) by User, DeviceId, Network, StrangeTime
+    | summarize HomeBefore = countif(HomeTime <= bin(StrangeTime, 1m)), HomeAfter = countif(HomeTime >= bin(StrangeTime, 1m)) by User, DeviceId, Network, StrangeTime
     | where HomeBefore > 0 and HomeAfter > 0
     | summarize SandwichedSignins = count() by User, DeviceId, Network;
 let FreshKeys = union isfuzzy=true
@@ -110,14 +159,22 @@ let FreshKeys = union isfuzzy=true
         | project User = tolower(tostring(TargetResources[0].userPrincipalName)), KeyBlob = tostring(TargetResources))
     | summarize FreshKeys = count(), KeyBlobs = make_list(KeyBlob, 20) by User;
 Strange
-| summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), HelloSignins = count(), IPs = make_set(IPAddress, 10), Countries = make_set(Country, 5), Apps = make_set(AppDisplayName, 5), DeviceName = take_any(DeviceName), EverTrusted = max(toint(Trusted)), NewNetwork = max(toint(NewNetwork)), NewDevice = max(toint(NewDevice)), NewCountry = max(toint(NewCountry)) by User, DeviceId, Network
+| summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), HelloSignins = count(), IPs = make_set(IPAddress, 10), Countries = make_set(Country, 5), Apps = make_set(AppDisplayName, 5), DeviceName = take_any(DeviceName), EverTrusted = max(toint(Trusted)), NewNetwork = max(toint(NewNetwork)), NewDevice = max(toint(NewDevice)), NewCountry = max(toint(NewCountry)), DefenderKnows = max(toint(DefenderKnows)), Comparable = max(toint(Comparable)), Calibrated = max(toint(Calibrated)), SawSignins = countif(DefenderSawIP), MismatchSignins = countif(DefenderMismatch), MismatchIPs = make_set_if(IPAddress, DefenderMismatch, 10), Agreement = max(Agreement) by User, DeviceId, Network
 | join kind=leftouter TwoPlaces on User, DeviceId, Network
 | join kind=leftouter FreshKeys on User
 | extend SandwichedSignins = coalesce(SandwichedSignins, 0), FreshKeys = coalesce(FreshKeys, 0)
 | extend FreshKeyForDevice = isnotempty(DeviceId) and tostring(KeyBlobs) has DeviceId
 | extend TwoPlacesAtOnce = SandwichedSignins > 0, KeyNeverProvisioned = NewDevice == 1 and not(FreshKeyForDevice), Unmanaged = NewDevice == 1 and EverTrusted == 0
-| extend Score = iff(TwoPlacesAtOnce, W_TwoPlaces, 0) + iff(KeyNeverProvisioned, W_KeyNeverProvisioned, 0) + iff(Unmanaged, W_Unmanaged, 0) + iff(NewCountry == 1, W_NewCountry, 0)
-| extend Path = case(isempty(DeviceId), "No device ID: Hello key used with no device attached", NewDevice == 1, "New device ID: thief's own device (unconfirmed path)", "Known device ID on a new network: real-ID replay (unconfirmed path)")
+| extend DefenderNeverSawIP = MismatchSignins > 0, RealDeviceConfirmed = SawSignins == HelloSignins
+| extend DefenderView = case(
+    DefenderKnows == 0, "No Defender data for this device ID",
+    DefenderNeverSawIP, "Defender never saw the device on these IPs (listed in MismatchIPs)",
+    RealDeviceConfirmed, "Defender saw the device on every one of these IPs: the real machine, roaming",
+    Comparable == 0, "Cannot compare: IPv6 sign-ins only",
+    Calibrated == 0, "Cannot compare: this device's sign-ins do not normally match Defender's IPs",
+    "Not judged: too recent, or only some IPs match")
+| extend Score = iff(RealDeviceConfirmed, 0, iff(TwoPlacesAtOnce, W_TwoPlaces, 0) + iff(KeyNeverProvisioned, W_KeyNeverProvisioned, 0) + iff(DefenderNeverSawIP, W_DefenderNeverSawIP, 0) + iff(Unmanaged, W_Unmanaged, 0) + iff(NewCountry == 1, W_NewCountry, 0))
+| extend Path = case(isempty(DeviceId), "No device ID: Hello key used with no device attached", NewDevice == 1, "New device ID: roadtx route (TrustedSec demo)", "Known device ID: the tool's own PRT request (README default)")
 | where Score >= MinScore
-| project User, Path, Score, TwoPlacesAtOnce, KeyNeverProvisioned, FreshKeyForDevice, FreshKeys, Unmanaged, NewCountry = NewCountry == 1, DeviceName, DeviceId, Network, IPs, Countries, FirstSeen, LastSeen, HelloSignins, Apps
+| project User, Path, Score, TwoPlacesAtOnce, DefenderNeverSawIP, KeyNeverProvisioned, DefenderView, MismatchIPs, FreshKeyForDevice, FreshKeys, Unmanaged, NewCountry = NewCountry == 1, DeviceName, DeviceId, Network, IPs, Countries, FirstSeen, LastSeen, HelloSignins, DefenderAgreement = Agreement, Apps
 | order by Score desc, FirstSeen desc
