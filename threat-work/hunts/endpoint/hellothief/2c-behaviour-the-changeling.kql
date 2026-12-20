@@ -1,0 +1,114 @@
+// name:              HelloThief 2C: The Changeling (Behaviour)
+// purpose:           Find a Windows Hello for Business key being used somewhere it was never provisioned: on a device ID the user has never used for Hello, or from a network their Hello key has never been used from.
+// starting_entities: None, runs tenant-wide.
+// required_tables:   SigninLogs
+// optional_tables:   AADNonInteractiveUserSignInLogs, AuditLogs (union isfuzzy=true; without AuditLogs every new device looks unprovisioned, so KeyNeverProvisioned stops meaning anything)
+// variables:         Lookback, Baseline, MinBaselineDays, OverlapWindow, MinScore, W_* weights
+// time_window:       7d hunt window ending at run time, plus the 21d before it as each user's baseline.
+// done_criteria:     Every row scoring 3 or more is tied to a real device the user holds (new laptop with a fresh key, known VPN or travel) or escalated; lower scores are closed once the network is explained.
+// artifact_type:     hunt
+// output_type:       analysis
+//
+// The identity half of the burglary: the stolen key turning up and working.
+// Whatever the thief does next, he has to present the Hello key to Entra from his own kit. That sign-in is logged
+// with the "Windows Hello for Business" method like any other, so the hunt starts from every Hello key use and asks
+// whether the device or the network is new for that user.
+//
+// Two paths, one query (see the Path column):
+//   New device ID      The path the TrustedSec write-up describes. The thief registers a device of his own and mints
+//                      the PRT there, so the sign-ins carry HIS device ID, not the victim's. A real new laptop
+//                      provisions a new Hello key first (an "Update user" audit event with SearchableDeviceKey and
+//                      NGC usage). A stolen key just turns up and works: KeyNeverProvisioned.
+//   Known device ID    The variant the write-up does not describe but the loot allows (device RSA key and transport
+//                      keys are collected too): the victim's real device ID replayed from somewhere else. Novelty
+//                      alone is hotel wifi, so the tell is TwoPlacesAtOnce: the Hello sign-in from the new network is
+//                      sandwiched, inside OverlapWindow, between the user's ordinary sign-ins from a usual network.
+//   No device ID       Hello key used with no device attached at all. Rare and worth a look on its own.
+//
+// Score is the sum of the W_* weights. It prioritises review. It is not a probability.
+// HYPOTHESIS GRADE. Not yet run on live data. Before trusting a score, run it across a known-good new laptop
+// enrolment and confirm FreshKeys is above zero for that user. If it is not, your tenants log key registration
+// differently and every new starter will look like a changeling.
+// Expected benign noise: split-tunnel VPN on a new wifi (two places at once, honestly), travel, and new laptops
+// before their first compliance check-in. Networks are compared by ASN where the log has one, otherwise by IP.
+// Surface: Sentinel Log Analytics (TimeGenerated).
+
+let Lookback = 7d;
+let Baseline = 21d;
+let MinBaselineDays = 3;
+let OverlapWindow = 1h;
+let MinScore = 1;
+let W_TwoPlaces = 3;
+let W_KeyNeverProvisioned = 3;
+let W_Unmanaged = 1;
+let W_NewCountry = 1;
+//
+let HuntStart = ago(Lookback);
+let BaselineStart = ago(Lookback + Baseline);
+let NetworkOf = (Asn:string, Ip:string) { iff(isnotempty(Asn) and Asn != "0", strcat("AS", Asn), Ip) };
+let HelloUse = materialize(
+    union isfuzzy=true
+        (SigninLogs
+        | where TimeGenerated > BaselineStart
+        | where ResultType == "0" and tostring(AuthenticationDetails) has "Windows Hello for Business"
+        | extend D = parse_json(tostring(DeviceDetail))
+        | project TimeGenerated, User = tolower(UserPrincipalName), DeviceId = tostring(D.deviceId), DeviceName = tostring(D.displayName), Trusted = coalesce(tobool(D.isCompliant), false) or coalesce(tobool(D.isManaged), false), IPAddress, Network = NetworkOf(tostring(column_ifexists("AutonomousSystemNumber", "")), IPAddress), Country = tostring(column_ifexists("Location", "")), AppDisplayName),
+        (AADNonInteractiveUserSignInLogs
+        | where TimeGenerated > BaselineStart
+        | where ResultType == "0" and tostring(AuthenticationDetails) has "Windows Hello for Business"
+        | extend D = parse_json(tostring(DeviceDetail))
+        | project TimeGenerated, User = tolower(UserPrincipalName), DeviceId = tostring(D.deviceId), DeviceName = tostring(D.displayName), Trusted = coalesce(tobool(D.isCompliant), false) or coalesce(tobool(D.isManaged), false), IPAddress, Network = NetworkOf(tostring(column_ifexists("AutonomousSystemNumber", "")), IPAddress), Country = tostring(column_ifexists("Location", "")), AppDisplayName));
+let Usual = HelloUse
+    | where TimeGenerated < HuntStart
+    | summarize UsualNetworks = make_set(Network, 100), UsualDevices = make_set(DeviceId, 50), UsualCountries = make_set(Country, 20), BaselineDays = dcount(bin(TimeGenerated, 1d)) by User;
+let Strange = materialize(
+    HelloUse
+    | where TimeGenerated >= HuntStart
+    | join kind=leftouter Usual on User
+    | extend BaselineDays = coalesce(BaselineDays, 0)
+    | where BaselineDays >= MinBaselineDays
+    | extend UsualNetworks = iff(isnull(UsualNetworks), dynamic([]), UsualNetworks), UsualDevices = iff(isnull(UsualDevices), dynamic([]), UsualDevices), UsualCountries = iff(isnull(UsualCountries), dynamic([]), UsualCountries)
+    | extend NewNetwork = not(set_has_element(UsualNetworks, Network)), NewDevice = not(set_has_element(UsualDevices, DeviceId)), NewCountry = isnotempty(Country) and not(set_has_element(UsualCountries, Country))
+    | where NewNetwork or NewDevice
+    | project TimeGenerated, User, DeviceId, DeviceName, Trusted, IPAddress, Network, Country, AppDisplayName, NewNetwork, NewDevice, NewCountry);
+let StrangeUsers = Strange | where NewNetwork | distinct User;
+let HomeActivity = union isfuzzy=true
+        (SigninLogs
+        | where TimeGenerated >= HuntStart - OverlapWindow
+        | where ResultType == "0"
+        | project TimeGenerated, User = tolower(UserPrincipalName), Network = NetworkOf(tostring(column_ifexists("AutonomousSystemNumber", "")), IPAddress)),
+        (AADNonInteractiveUserSignInLogs
+        | where TimeGenerated >= HuntStart - OverlapWindow
+        | where ResultType == "0"
+        | project TimeGenerated, User = tolower(UserPrincipalName), Network = NetworkOf(tostring(column_ifexists("AutonomousSystemNumber", "")), IPAddress))
+    | where User in (StrangeUsers)
+    | join kind=inner (Usual | project User, UsualNetworks) on User
+    | where set_has_element(UsualNetworks, Network)
+    | summarize by User, HomeBin = bin(TimeGenerated, 10m);
+let TwoPlaces = Strange
+    | where NewNetwork
+    | project User, DeviceId, Network, StrangeTime = TimeGenerated
+    | join kind=inner HomeActivity on User
+    | where HomeBin between ((StrangeTime - OverlapWindow) .. (StrangeTime + OverlapWindow))
+    | summarize HomeBefore = countif(HomeBin <= StrangeTime), HomeAfter = countif(HomeBin > StrangeTime) by User, DeviceId, Network, StrangeTime
+    | where HomeBefore > 0 and HomeAfter > 0
+    | summarize SandwichedSignins = count() by User, DeviceId, Network;
+let FreshKeys = union isfuzzy=true
+        (datatable(TimeGenerated:datetime, User:string) []),
+        (AuditLogs
+        | where TimeGenerated > HuntStart - 1d
+        | where OperationName == "Update user"
+        | where tostring(TargetResources) has "SearchableDeviceKey" and tostring(TargetResources) has "NGC"
+        | project TimeGenerated, User = tolower(tostring(TargetResources[0].userPrincipalName)))
+    | summarize FreshKeys = count() by User;
+Strange
+| summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), HelloSignins = count(), IPs = make_set(IPAddress, 10), Countries = make_set(Country, 5), Apps = make_set(AppDisplayName, 5), DeviceName = take_any(DeviceName), EverTrusted = max(toint(Trusted)), NewNetwork = max(toint(NewNetwork)), NewDevice = max(toint(NewDevice)), NewCountry = max(toint(NewCountry)) by User, DeviceId, Network
+| join kind=leftouter TwoPlaces on User, DeviceId, Network
+| join kind=leftouter FreshKeys on User
+| extend SandwichedSignins = coalesce(SandwichedSignins, 0), FreshKeys = coalesce(FreshKeys, 0)
+| extend TwoPlacesAtOnce = SandwichedSignins > 0, KeyNeverProvisioned = NewDevice == 1 and FreshKeys == 0, Unmanaged = NewDevice == 1 and EverTrusted == 0
+| extend Score = iff(TwoPlacesAtOnce, W_TwoPlaces, 0) + iff(KeyNeverProvisioned, W_KeyNeverProvisioned, 0) + iff(Unmanaged, W_Unmanaged, 0) + iff(NewCountry == 1, W_NewCountry, 0)
+| extend Path = case(isempty(DeviceId), "No device ID: Hello key used with no device attached", NewDevice == 1, "New device ID: the published HelloThief path", "Known device ID on a new network: real-ID replay (unpublished variant)")
+| where Score >= MinScore
+| project User, Path, Score, TwoPlacesAtOnce, KeyNeverProvisioned, Unmanaged, NewCountry = NewCountry == 1, DeviceName, DeviceId, Network, IPs, Countries, FirstSeen, LastSeen, HelloSignins, FreshKeys, Apps
+| order by Score desc, FirstSeen desc

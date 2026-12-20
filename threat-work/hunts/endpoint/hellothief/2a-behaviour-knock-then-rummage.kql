@@ -38,17 +38,19 @@ let Rummage = union isfuzzy=true
     | project StepTime = Timestamp, DeviceId, Step = "Hive save via Remote Registry", Detail = FolderPath),
     (DeviceRegistryEvents
     | where Timestamp > ago(Lookback)
-    | where ActionType == "RegistryValueSet" and RegistryKey has @"Services\RemoteRegistry" and RegistryValueName == "Start"
+    | where ActionType == "RegistryValueSet" and RegistryKey has @"Services\RemoteRegistry" and RegistryValueName =~ "Start"
     | project StepTime = Timestamp, DeviceId, Step = "Remote Registry start type changed", Detail = strcat(PreviousRegistryValueData, " -> ", RegistryValueData)),
     (DeviceEvents
     | where Timestamp > ago(Lookback)
     | where ActionType == "ServiceInstalled"
     | extend ServiceName = tostring(parse_json(AdditionalFields).ServiceName)
-    | project StepTime = Timestamp, DeviceId, Step = iff(ServiceName matches regex @"^WHfB[a-z]{4}$", "Service installed (WHfB name pattern)", "Service installed"), Detail = strcat(ServiceName, "  ->  ", FolderPath)),
+    | project StepTime = Timestamp, DeviceId, Step = iff(ServiceName startswith "WHfB", "Service installed (WHfB name pattern)", "Service installed"), Detail = strcat(ServiceName, "  ->  ", FolderPath)),
     (DeviceProcessEvents
     | where Timestamp > ago(Lookback)
     | where FileName =~ "robocopy.exe" and (AccountSid == "S-1-5-18" or AccountName =~ "system")
     | project StepTime = Timestamp, DeviceId, Step = "Robocopy as SYSTEM", Detail = ProcessCommandLine);
 Knocks
 | join kind=inner Rummage on DeviceId
-| where
+| where StepTime between (KnockTime .. (KnockTime + ChainWindow))
+| summarize FirstKnock = min(KnockTime), LastStep = max(StepTime), StepCount = dcount(Step), NamedService = countif(Step has "WHfB name pattern") > 0, Steps = make_set(Step), Details = make_set(Detail, 20) by DeviceName, LocalAccount, RemoteIP, RemoteDeviceName
+| order by NamedService desc, StepCount desc, FirstKnock desc
