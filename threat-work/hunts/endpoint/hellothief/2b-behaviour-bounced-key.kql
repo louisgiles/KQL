@@ -1,20 +1,21 @@
-// name:              HelloThief 2B: The Bounced Key (Behaviour)
-// purpose:           Find Entra sign-ins where a Windows Hello for Business key was refused, headlined by a key replayed from a disabled device.
-// starting_entities: None, runs tenant-wide.
+// name:              HelloThief 2B: The Bounced Key (Post-containment check)
+// purpose:           Confirm whether a Windows Hello for Business key was replayed after its device was disabled, and baseline the wider NGC refusal family.
+// starting_entities: None, runs tenant-wide. Most useful scoped to a user or device after containment.
 // required_tables:   SigninLogs
 // optional_tables:   AADNonInteractiveUserSignInLogs (union isfuzzy=true; a missing table only removes that arm)
 // variables:         Lookback, NgcErrors, NgcCodes
 // time_window:       30d ending at run time.
-// done_criteria:     Every 130007 row is matched to a device disabled on purpose and the user's WHfB method is deleted and re-enrolled, or escalated; the other codes are explained by a re-imaged, deleted or re-enrolled device.
+// done_criteria:     For a contained device, any 130007 row after the disable time means the key was stolen: delete the user's WHfB method, reset the PIN and re-enrol from a clean device, or escalate. Fleet-wide 130007/130008 rows are expected from lost, retired or stale devices and are not escalated on their own.
 // artifact_type:     hunt
 // output_type:       analysis
 //
 // Entra turning a Hello key away at the door.
-// 130007 is the headline: a key replayed from a device that has already been disabled, which is exactly what a thief
-// sees after containment. If it fires, the key was stolen before the device was pulled, so finish the job: delete the
-// WHfB method, then reset the PIN and re-enrol from a clean device. Revoking sessions alone does not kill a Hello key.
-// The other four codes are the same family and mostly benign. Useful as a baseline, and a burst of 130005 or 130008
-// for one user from an odd IP is worth a second look.
+// This is a confirmation query, not a detection: 130007 only appears once a device has been disabled. Run fleet-wide
+// today it will mostly return retired laptops and stale device objects.
+// 130007 is the headline: a key replayed from a disabled device, which is exactly what a thief sees after containment.
+// If it fires for a contained device, the key was stolen before the device was pulled. Revoking sessions alone does not kill a Hello key.
+// The other four codes are the same family and mostly benign. A burst of 130005 or 130008 for one user from an odd IP is worth a second look.
+// DeviceId may not be populated on failed attempts; confirm before relying on it.
 // Surface: Sentinel Log Analytics (TimeGenerated).
 
 let Lookback = 30d;
