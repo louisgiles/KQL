@@ -1,0 +1,48 @@
+// name:              HelloThief 2A: Knock, Then Rummage (Behaviour)
+// purpose:           Chain an inbound NTLM network logon by a local account to the collection steps that follow it on the same device.
+// starting_entities: None, runs population-wide.
+// required_tables:   DeviceLogonEvents
+// optional_tables:   DeviceFileEvents, DeviceEvents, DeviceProcessEvents (union isfuzzy=true; at least one must exist or the chain has nothing to join)
+// variables:         Lookback, ChainWindow
+// time_window:       14d ending at run time. ChainWindow (10m) is the gap allowed between the logon and each step.
+// done_criteria:     Every row with StepCount 2 or 3 is explained by a named admin tool and owner or escalated; StepCount 1 rows are reviewed for the source IP and what was installed or copied.
+// artifact_type:     hunt
+// output_type:       analysis
+//
+// The whole burglary in one row.
+// The knock: an inbound NTLM network logon with a LOCAL account (the tool authenticates with local admin
+// credentials). The rummage: within ChainWindow on the same device, a hive save through Remote Registry (SYSTEM and
+// SECURITY, for the DPAPI_SYSTEM secret), a new service, or robocopy running as SYSTEM.
+// StepCount 2 or 3 is the full HelloThief shape.
+// RemoteIP is the attacker foothold. If RemoteDeviceName is empty or unknown, it is probably not an onboarded device.
+// The hive temp file names are not published, so that leg matches any .tmp dropped straight into System32 or
+// Windows\Temp by the Remote Registry service host. Same shape as impacket secretsdump.
+// Surface: Defender Advanced Hunting (Timestamp).
+
+let Lookback = 14d;
+let ChainWindow = 10m;
+let Knocks = DeviceLogonEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "LogonSuccess" and LogonType == "Network" and Protocol =~ "NTLM"
+    | where isnotempty(RemoteIP) and RemoteIP !in ("127.0.0.1", "::1")
+    | where tolower(AccountDomain) == tolower(tostring(split(DeviceName, ".")[0]))
+    | project KnockTime = Timestamp, DeviceId, DeviceName, LocalAccount = AccountName, RemoteIP, RemoteDeviceName;
+let Rummage = union isfuzzy=true
+    (DeviceFileEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "FileCreated" and InitiatingProcessFileName =~ "svchost.exe" and InitiatingProcessCommandLine has_any ("RemoteRegistry", "localService")
+    | where FileName endswith ".tmp" and FolderPath matches regex @"(?i)^[a-z]:\\Windows\\(System32|Temp)\\[^\\]+\.tmp$"
+    | project StepTime = Timestamp, DeviceId, Step = "Hive save via Remote Registry", Detail = FolderPath),
+    (DeviceEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "ServiceInstalled"
+    | project StepTime = Timestamp, DeviceId, Step = "Service installed", Detail = strcat(tostring(parse_json(AdditionalFields).ServiceName), "  ->  ", FolderPath)),
+    (DeviceProcessEvents
+    | where Timestamp > ago(Lookback)
+    | where FileName =~ "robocopy.exe" and (AccountSid == "S-1-5-18" or AccountName =~ "system")
+    | project StepTime = Timestamp, DeviceId, Step = "Robocopy as SYSTEM", Detail = ProcessCommandLine);
+Knocks
+| join kind=inner Rummage on DeviceId
+| where StepTime between (KnockTime .. (KnockTime + ChainWindow))
+| summarize FirstKnock = min(KnockTime), LastStep = max(StepTime), StepCount = dcount(Step), Steps = make_set(Step), Details = make_set(Detail, 20) by DeviceName, LocalAccount, RemoteIP, RemoteDeviceName
+| order by StepCount desc, FirstKnock desc
