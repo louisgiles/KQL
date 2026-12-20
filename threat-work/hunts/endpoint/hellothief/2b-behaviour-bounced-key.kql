@@ -1,0 +1,41 @@
+// name:              HelloThief 2B: The Bounced Key (Behaviour)
+// purpose:           Find Entra sign-ins where a Windows Hello for Business key was refused, headlined by a key replayed from a disabled device.
+// starting_entities: None, runs tenant-wide.
+// required_tables:   SigninLogs
+// optional_tables:   AADNonInteractiveUserSignInLogs (union isfuzzy=true; a missing table only removes that arm)
+// variables:         Lookback, NgcErrors, NgcCodes
+// time_window:       30d ending at run time.
+// done_criteria:     Every 130007 row is matched to a device disabled on purpose and the user's WHfB method is deleted and re-enrolled, or escalated; the other codes are explained by a re-imaged, deleted or re-enrolled device.
+// artifact_type:     hunt
+// output_type:       analysis
+//
+// Entra turning a Hello key away at the door.
+// 130007 is the headline: a key replayed from a device that has already been disabled, which is exactly what a thief
+// sees after containment. If it fires, the key was stolen before the device was pulled, so finish the job: delete the
+// WHfB method, then reset the PIN and re-enrol from a clean device. Revoking sessions alone does not kill a Hello key.
+// The other four codes are the same family and mostly benign. Useful as a baseline, and a burst of 130005 or 130008
+// for one user from an odd IP is worth a second look.
+// Surface: Sentinel Log Analytics (TimeGenerated).
+
+let Lookback = 30d;
+let NgcErrors = datatable(ResultType:string, Meaning:string) [
+    "130004", "NgcKeyNotFound: user has no NGC ID key configured",
+    "130005", "NgcInvalidSignature: NGC key signature failed verification",
+    "130006", "NgcTransportKeyNotFound: transport key not configured on the device",
+    "130007", "NgcDeviceIsDisabled: Hello key replayed from a disabled device",
+    "130008", "NgcDeviceIsNotFound: device referenced by the NGC key was not found"
+];
+let NgcCodes = dynamic(["130004", "130005", "130006", "130007", "130008"]);
+union isfuzzy=true
+    (SigninLogs
+    | where TimeGenerated > ago(Lookback)
+    | where ResultType in (NgcCodes)
+    | project TimeGenerated, UserPrincipalName, ResultType, IPAddress, AppDisplayName, UserAgent, DeviceId = tostring(parse_json(tostring(DeviceDetail)).deviceId)),
+    (AADNonInteractiveUserSignInLogs
+    | where TimeGenerated > ago(Lookback)
+    | where ResultType in (NgcCodes)
+    | project TimeGenerated, UserPrincipalName, ResultType, IPAddress, AppDisplayName, UserAgent, DeviceId = tostring(parse_json(tostring(DeviceDetail)).deviceId))
+| lookup kind=leftouter NgcErrors on ResultType
+| summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Attempts = count(), IPs = make_set(IPAddress, 10), DeviceIds = make_set(DeviceId, 5), Apps = make_set(AppDisplayName, 5), UserAgents = make_set(UserAgent, 5) by UserPrincipalName, ResultType, Meaning
+| extend Priority = iff(ResultType == "130007", 1, 2)
+| order by Priority asc, LastSeen desc

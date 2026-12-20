@@ -1,0 +1,38 @@
+// name:              HelloThief 1A: The Name Badge (IOCs)
+// purpose:           Find the HelloThief tool, its repo and its accomplice tooling by name across process, file and network telemetry.
+// starting_entities: None, runs population-wide. Optionally SHA256 values dropped into HashIOCs.
+// required_tables:   DeviceProcessEvents
+// optional_tables:   DeviceFileEvents, DeviceNetworkEvents (union isfuzzy=true; a missing table only removes that arm)
+// variables:         Lookback, Primary, AllNames, HashIOCs
+// time_window:       30d ending at run time. Shorten Lookback for triage or extend it only within available retention.
+// done_criteria:     Every "HelloThief" tier row is tied to an authorised tester or escalated; every "Accomplice" row is confirmed as known security tooling or escalated.
+// artifact_type:     hunt
+// output_type:       analysis
+//
+// The thief wearing a badge with his name on it.
+// HelloThief is a public Python script, so nobody has published hashes worth having and one edit would break them
+// anyway. What survives is names and repo strings. HashIOCs is an empty slot for SHA256s if you hash a copy yourself.
+// Tier "HelloThief" is the real thing. Tier "Accomplice" is the supporting cast (ROADtools, hashcat) and will also
+// light up for any other red team work.
+// Surface: Defender Advanced Hunting (Timestamp).
+
+let Lookback = 30d;
+let Primary = dynamic(["hellothief", "OffsecPierogi"]);
+let AllNames = dynamic(["hellothief", "OffsecPierogi", "roadtx", "roadrecon", "PRTremote", "hashcat"]);
+let HashIOCs = dynamic([]);
+union isfuzzy=true
+    (DeviceProcessEvents
+    | where Timestamp > ago(Lookback)
+    | where ProcessCommandLine has_any (AllNames) or FileName has_any (AllNames) or SHA256 in (HashIOCs)
+    | project Timestamp, DeviceName, Source = "Process", Account = AccountName, Evidence = ProcessCommandLine, Via = InitiatingProcessFileName, SHA256),
+    (DeviceFileEvents
+    | where Timestamp > ago(Lookback)
+    | where FolderPath has_any (AllNames) or FileOriginUrl has_any (AllNames) or FileOriginReferrerUrl has_any (AllNames) or SHA256 in (HashIOCs)
+    | project Timestamp, DeviceName, Source = "File", Account = InitiatingProcessAccountName, Evidence = strcat(FolderPath, "  <-  ", FileOriginUrl), Via = InitiatingProcessFileName, SHA256),
+    (DeviceNetworkEvents
+    | where Timestamp > ago(Lookback)
+    | where RemoteUrl has_any (AllNames) or InitiatingProcessCommandLine has_any (AllNames)
+    | project Timestamp, DeviceName, Source = "Network", Account = InitiatingProcessAccountName, Evidence = strcat(RemoteUrl, "  |  ", InitiatingProcessCommandLine), Via = InitiatingProcessFileName, SHA256 = InitiatingProcessSHA256)
+| extend Tier = iff(Evidence has_any (Primary) or SHA256 in (HashIOCs), "HelloThief", "Accomplice")
+| summarize FirstSeen = min(Timestamp), LastSeen = max(Timestamp), Hits = count(), Sources = make_set(Source), Sample = take_any(Evidence) by DeviceName, Account, Tier, Via
+| order by Tier desc, LastSeen desc

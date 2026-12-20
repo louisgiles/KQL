@@ -1,0 +1,31 @@
+// name:              HelloThief 3A: The Borrowed Uniform (Execution)
+// purpose:           Find robocopy running as SYSTEM from a service, or any robocopy that names a Windows Hello or DPAPI key store.
+// starting_entities: None, runs population-wide.
+// required_tables:   DeviceProcessEvents
+// optional_tables:   None.
+// variables:         Lookback, KeyStores
+// time_window:       30d ending at run time.
+// done_criteria:     Every Score 3 and Score 2 row is escalated unless a named owner explains the copy; Score 1 rows are closed once the command line shows a known backup or migration job.
+// artifact_type:     hunt
+// output_type:       analysis
+//
+// The NGC folder is locked to SYSTEM, so local admin over SMB gets refused. HelloThief's answer is to put on a
+// SYSTEM uniform: a temporary service that runs robocopy to copy the folder out. This is the best victim-side
+// execution signal in pure Defender telemetry, and likely the common path rather than the exception.
+// Score 3: robocopy born from services.exe and naming a key store.
+// Score 2: names a key store.
+// Score 1: SYSTEM robocopy from a service with other paths (read the command line; the staging path is not published).
+// Surface: Defender Advanced Hunting (Timestamp).
+
+let Lookback = 30d;
+let KeyStores = dynamic(["Microsoft\\Ngc", "Crypto\\Keys", "Microsoft\\Protect", "ServiceProfiles\\LocalService", "Microsoft\\Vault"]);
+DeviceProcessEvents
+| where Timestamp > ago(Lookback)
+| where FileName =~ "robocopy.exe" or ProcessCommandLine has "robocopy"
+| extend IsSystem = AccountSid == "S-1-5-18" or AccountName =~ "system"
+| extend ServiceBorn = InitiatingProcessFileName =~ "services.exe" or InitiatingProcessParentFileName =~ "services.exe"
+| extend TouchesKeyStores = ProcessCommandLine has_any (KeyStores)
+| where TouchesKeyStores or (IsSystem and ServiceBorn)
+| extend Score = case(TouchesKeyStores and ServiceBorn, 3, TouchesKeyStores, 2, 1)
+| project Timestamp, DeviceName, Score, AccountName, ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessCommandLine, InitiatingProcessParentFileName
+| order by Score desc, Timestamp desc
