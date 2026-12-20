@@ -1,5 +1,5 @@
 // name:              HelloThief 3A: The Borrowed Uniform (Execution)
-// purpose:           Find robocopy running as SYSTEM from a service, or any robocopy that names a Windows Hello or DPAPI key store.
+// purpose:           Find robocopy running as SYSTEM from a service, or any robocopy that names a Windows Hello or DPAPI key store or the HelloThief staging folder.
 // starting_entities: None, runs population-wide.
 // required_tables:   DeviceProcessEvents
 // optional_tables:   None.
@@ -12,13 +12,16 @@
 // The NGC folder is locked to SYSTEM, so local admin over SMB gets refused. HelloThief's answer is to put on a
 // SYSTEM uniform: a temporary service that runs robocopy to copy the folder out. This is the best victim-side
 // execution signal in pure Defender telemetry, and likely the common path rather than the exception.
-// Score 3: robocopy born from services.exe and naming a key store.
-// Score 2: names a key store.
-// Score 1: SYSTEM robocopy from a service with other paths (read the command line; the staging path is not published).
+// Score 3: robocopy born from services.exe (directly, or via cmd.exe) and naming a key store or ngc_export.
+// Score 2: names a key store or ngc_export.
+// Score 1: SYSTEM robocopy from a service with other paths (read the command line).
+// ngc_export staging folder comes from the colleague write-up and is unverified.
+// One run can produce two rows (the cmd.exe /c wrapper and robocopy itself). Backup/RMM agents usually spawn robocopy
+// from their own process, not services.exe, so Score 1 volume should be low.
 // Surface: Defender Advanced Hunting (Timestamp).
 
 let Lookback = 30d;
-let KeyStores = dynamic(["Microsoft\\Ngc", "Crypto\\Keys", "Microsoft\\Protect", "ServiceProfiles\\LocalService", "Microsoft\\Vault"]);
+let KeyStores = dynamic(["Microsoft\\Ngc", "Crypto\\Keys", "Microsoft\\Protect", "ServiceProfiles\\LocalService", "Microsoft\\Vault", "ngc_export"]);
 DeviceProcessEvents
 | where Timestamp > ago(Lookback)
 | where FileName =~ "robocopy.exe" or ProcessCommandLine has "robocopy"
