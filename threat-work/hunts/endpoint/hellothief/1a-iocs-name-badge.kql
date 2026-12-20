@@ -14,14 +14,16 @@
 // anyway. What survives is names, repo strings and loot file names. HashIOCs is an empty slot for SHA256s if you hash a copy yourself.
 // Tier "HelloThief" is the real thing. Tier "Accomplice" is the supporting cast (ROADtools, hashcat, loot/staging names)
 // and will also light up for any other red team work.
-// Loot/staging names (hc28100, ngc_export, prt_data.json, token_ms_graph.json) come from the colleague write-up and are unverified.
-// This only fires where the operator's own machine is onboarded (insider, red team, compromised admin box). It is not victim-side coverage.
+// Loot names whfb_pin (as in whfb_pin_{userid}.hc28100), hc28100 and prt.txt match the output table in the tool's README (read 20 Dec 2026).
+// ngc_export, prt_data.json and token_ms_graph.json come from the colleague write-up, are not in that README, and stay unverified.
+// This only fires where the operator's own machine is onboarded (insider, red team, compromised admin box). It is not victim-side coverage,
+// with one exception: if ngc_export really is the staging folder on the target, a File hit for it is victim-side.
 // The network arm effectively matches on command line only: RemoteUrl is usually just the host (github.com).
 // Surface: Defender Advanced Hunting (Timestamp).
 
 let Lookback = 30d;
 let Primary = dynamic(["hellothief", "OffsecPierogi"]);
-let AllNames = dynamic(["hellothief", "OffsecPierogi", "roadtx", "roadrecon", "PRTremote", "hashcat", "hc28100", "ngc_export", "prt_data.json", "token_ms_graph.json"]);
+let AllNames = dynamic(["hellothief", "OffsecPierogi", "roadtx", "roadrecon", "PRTremote", "hashcat", "hc28100", "whfb_pin", "prt.txt", "ngc_export", "prt_data.json", "token_ms_graph.json"]);
 let HashIOCs = dynamic([]);
 union isfuzzy=true
     (DeviceProcessEvents
